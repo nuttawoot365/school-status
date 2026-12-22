@@ -81,6 +81,29 @@
   #loginSection, #schoolPickSection, #resultsSection{display:none}
   #loginSection.show, #schoolPickSection.show, #resultsSection.show{display:block}
   .hint{font-size:.82rem; color:var(--sub)}
+  .flow-pipeline{display:grid; grid-template-columns:repeat(auto-fit, minmax(150px,1fr)); gap:12px}
+  .flow-node{
+    position:relative; border-radius:12px; border:1px solid var(--line);
+    padding:16px 14px 14px; text-align:center; background:#fff;
+  }
+  .flow-node.ok{border-color:var(--ok); background:var(--ok-bg)}
+  .flow-node.missing{border-color:var(--line); background:var(--bg)}
+  .flow-node.failed{border-color:var(--err); background:var(--err-bg)}
+  .flow-step{
+    position:absolute; top:-8px; left:-8px; width:20px; height:20px; border-radius:50%;
+    background:var(--step-bg); color:#fff; font-size:.7rem; font-weight:700;
+    display:flex; align-items:center; justify-content:center;
+  }
+  .flow-icon{
+    width:28px; height:28px; border-radius:50%; margin:0 auto 8px; display:flex;
+    align-items:center; justify-content:center; font-weight:700; font-size:.85rem; color:#fff;
+    background:var(--sub);
+  }
+  .flow-node.ok .flow-icon{background:var(--ok)}
+  .flow-node.missing .flow-icon{background:var(--warn)}
+  .flow-node.failed .flow-icon{background:var(--err)}
+  .flow-label{font-weight:600; font-size:.88rem; margin-bottom:4px}
+  .flow-count{font-size:.78rem; color:var(--sub)}
 </style>
 </head>
 <body>
@@ -128,14 +151,21 @@
 
 <script>
 (function () {
-  var API_BASE = 'https://posapi.kssystem.pro/api'
+  var API_BASE = 'https://api.kssystem.pro/api'
   var token = null
   var decoded = null
   var schools = []
 
-  // บทบาทที่ถือว่า "ตั้งค่าระบบ POS พร้อมใช้งานของโรงเรียนนั้นแล้ว" — ยังไม่ได้ยืนยันกับผู้ใช้จริง
-  // ปรับได้ที่ตัวแปรนี้ตัวเดียวถ้านิยาม "ครบ" เปลี่ยน
-  var REQUIRED_ROLES = ['POS_MANAGER', 'STALL_OWNER']
+  // แผนผังขั้นตอนการนำเข้าข้อมูล — อิงลำดับจากสารบัญคู่มือระบบวิชาการ (academic-guide.html)
+  // แต่ละขั้นเช็คจากจำนวนแถวจริงใน endpoint ที่ใกล้เคียงที่สุด ไม่ใช่การตรวจครบถ้วนของเนื้อหา
+  var ACADEMIC_STAGES = [
+    { key: 'setup', label: 'ตั้งค่าระบบ', hint: 'ระดับชั้น/ห้องเรียน' },
+    { key: 'students', label: 'ข้อมูลนักเรียน', hint: 'จำนวนนักเรียนที่ลงทะเบียน' },
+    { key: 'curriculum', label: 'หลักสูตร/รายวิชา', hint: 'รายวิชาที่ตั้งค่าไว้' },
+    { key: 'scoreEntry', label: 'บันทึกคะแนนและตัดเกรด', hint: 'ช่วงเวลาบันทึกคะแนนของปีการศึกษาล่าสุด' },
+    { key: 'homeVisit', label: 'เยี่ยมบ้านนักเรียน', hint: 'จำนวนนักเรียนที่เยี่ยมแล้ว ปีการศึกษาล่าสุด' },
+    { key: 'users', label: 'จัดการผู้ใช้งาน', hint: 'บัญชีบุคลากรที่สร้างไว้' },
+  ]
 
   var loginSection = document.getElementById('loginSection')
   var schoolPickSection = document.getElementById('schoolPickSection')
@@ -208,7 +238,7 @@
       var isSuperAdmin = roles.indexOf('SUPER_ADMIN') !== -1
 
       if (isSuperAdmin) {
-        var schoolsRes = await apiGet('/schools')
+        var schoolsRes = await apiGet('/schools?page=1&pageSize=200')
         schools = schoolsRes.data || schoolsRes || []
         schoolSelect.innerHTML = schools.map(function (s) {
           return '<option value="' + s.id + '">' + (s.nameTh || s.nameEn || ('#' + s.id)) + '</option>'
@@ -233,50 +263,96 @@
     loadSchoolStatus(id, school ? (school.nameTh || school.nameEn) : ('#' + id))
   })
 
+  function extractCount(json) {
+    if (!json) return 0
+    if (json.pagination && typeof json.pagination.count !== 'undefined') return Number(json.pagination.count) || 0
+    if (typeof json.count !== 'undefined') return Number(json.count) || 0
+    if (Array.isArray(json.data)) return json.data.length
+    if (Array.isArray(json)) return json.length
+    return 0
+  }
+
+  async function safeCount(path, note) {
+    try {
+      var json = await apiGet(path)
+      return { count: extractCount(json), ok: true }
+    } catch (err) {
+      return { count: 0, ok: false, note: note || (err.message || String(err)) }
+    }
+  }
+
+  async function safeHomeVisitCount(schoolId, semesterId) {
+    try {
+      var json = await apiGet('/home-visits/summary?schoolId=' + schoolId + '&semesterId=' + semesterId)
+      var rows = json.data || []
+      var visited = rows.reduce(function (sum, r) { return sum + (r.visited || 0) }, 0)
+      return { count: visited, ok: true }
+    } catch (err) {
+      return { count: 0, ok: false, note: err.message || String(err) }
+    }
+  }
+
+  async function findLatestSemesterId(schoolId) {
+    try {
+      var json = await apiGet('/semesters?schoolId=' + schoolId + '&page=1&pageSize=100')
+      var rows = json.data || []
+      if (!rows.length) return null
+      rows.sort(function (a, b) { return new Date(b.startDate || 0) - new Date(a.startDate || 0) })
+      return rows[0].id
+    } catch (err) {
+      return null
+    }
+  }
+
   async function loadSchoolStatus(schoolId, schoolLabel) {
     resultsTitle.textContent = 'สถานะโรงเรียน: ' + schoolLabel
-    resultsBody.innerHTML = '<p class="hint">กำลังโหลด…</p>'
+    resultsBody.innerHTML = '<p class="hint">กำลังโหลดแผนภาพการไหลของข้อมูล…</p>'
     showSection(resultsSection)
 
     try {
-      var staffRes = await apiGet('/staff?schoolId=' + schoolId + '&pageSize=1000')
-      var staffList = staffRes.data || staffRes.data?.data || []
-      if (staffRes.data && staffRes.data.data) staffList = staffRes.data.data
+      var semesterId = await findLatestSemesterId(schoolId)
+      var noSemesterNote = 'ยังไม่มีปีการศึกษา/ภาคเรียน'
 
-      var counts = {}
-      REQUIRED_ROLES.forEach(function (r) { counts[r] = 0 })
-      staffList.forEach(function (staff) {
-        var roleNames = staff.roleNames || staff.roles || (staff.role ? [staff.role] : [])
-        roleNames.forEach(function (r) {
-          var up = String(r).toUpperCase()
-          if (counts.hasOwnProperty(up)) counts[up] += 1
-        })
-      })
+      var stageResults = {}
+      stageResults.setup = await safeCount('/class-levels?schoolId=' + schoolId + '&page=1&pageSize=1')
+      stageResults.students = await safeCount('/students?schoolId=' + schoolId + '&page=1&pageSize=1')
+      stageResults.curriculum = await safeCount('/subject?schoolId=' + schoolId + '&page=1&pageSize=1')
+      stageResults.scoreEntry = semesterId
+        ? await safeCount('/score-entry-period?schoolId=' + schoolId + '&semesterId=' + semesterId)
+        : { count: 0, ok: true, note: noSemesterNote }
+      stageResults.homeVisit = semesterId
+        ? await safeHomeVisitCount(schoolId, semesterId)
+        : { count: 0, ok: true, note: noSemesterNote }
+      stageResults.users = await safeCount('/staff?schoolId=' + schoolId + '&page=1&pageSize=1')
 
-      var missing = REQUIRED_ROLES.filter(function (r) { return counts[r] === 0 })
-      var isComplete = missing.length === 0
-      var percent = Math.round(((REQUIRED_ROLES.length - missing.length) / REQUIRED_ROLES.length) * 100)
+      var doneCount = ACADEMIC_STAGES.filter(function (s) { return stageResults[s.key].count > 0 }).length
+      var percent = Math.round((doneCount / ACADEMIC_STAGES.length) * 100)
+      var ringColor = doneCount === ACADEMIC_STAGES.length ? 'var(--ok)' : (doneCount === 0 ? 'var(--err)' : 'var(--warn)')
 
-      var chips = REQUIRED_ROLES.map(function (r) {
-        var ok = counts[r] > 0
-        return '<span class="chip ' + (ok ? 'ok' : 'missing') + '">' + r + (ok ? ' (' + counts[r] + ')' : ' — ยังไม่มี') + '</span>'
+      var nodesHtml = ACADEMIC_STAGES.map(function (stage, i) {
+        var r = stageResults[stage.key]
+        var state = !r.ok ? 'failed' : (r.count > 0 ? 'ok' : 'missing')
+        var countText = !r.ok
+          ? ('โหลดไม่สำเร็จ')
+          : (r.note || (r.count + ' รายการ'))
+        return (
+          '<div class="flow-node ' + state + '">' +
+          '<div class="flow-step">' + (i + 1) + '</div>' +
+          '<div class="flow-icon">' + (state === 'ok' ? '✓' : (state === 'failed' ? '!' : '✕')) + '</div>' +
+          '<div class="flow-label">' + stage.label + '</div>' +
+          '<div class="flow-count">' + countText + '</div>' +
+          '</div>'
+        )
       }).join('')
 
-      var ringColor = isComplete ? 'var(--ok)' : 'var(--warn)'
-      var statusClass = isComplete ? 'complete' : 'incomplete'
-      var statusText = isComplete ? 'ครบแล้ว' : ('ยังขาด: ' + missing.join(', '))
-
       resultsBody.innerHTML =
-        '<div class="cards"><div class="card">' +
-        '<div class="card-top">' +
+        '<div class="card-top" style="margin-bottom:18px">' +
         '<div class="ring" style="background:' + ringColor + '">' + percent + '%</div>' +
-        '<div><div style="font-weight:600">บุคลากรทั้งหมด ' + staffList.length + ' บัญชี</div>' +
-        '<div class="hint">นับเฉพาะบทบาทที่จำเป็นต่อการตั้งค่าระบบวิชาการ</div></div>' +
+        '<div><div style="font-weight:600">ขั้นตอนที่มีข้อมูลแล้ว ' + doneCount + ' / ' + ACADEMIC_STAGES.length + '</div>' +
+        '<div class="hint">อิงจากสารบัญคู่มือระบบวิชาการ (ตั้งค่าระบบ → นักเรียน → หลักสูตร → บันทึกคะแนน → เยี่ยมบ้าน → ผู้ใช้งาน)</div></div>' +
         '</div>' +
-        '<div>' + chips + '</div>' +
-        '<span class="status-chip ' + statusClass + '">' + statusText + '</span>' +
-        '</div></div>' +
-        '<div class="warn" style="margin-top:16px">นิยาม "ครบ" ตอนนี้คือมี POS_MANAGER และ STALL_OWNER อย่างน้อยบทบาทละ 1 คน — ยังไม่ได้ยืนยันกับผู้ใช้จริงว่าตรงกับเงื่อนไขทางธุรกิจหรือไม่ ปรับได้ที่ตัวแปร REQUIRED_ROLES ในโค้ด</div>'
+        '<div class="flow-pipeline">' + nodesHtml + '</div>' +
+        '<div class="warn" style="margin-top:16px">เช็คจาก "มีข้อมูลอยู่หรือไม่" ของแต่ละเมนูเท่านั้น ไม่ได้ตรวจความครบถ้วน/ความถูกต้องของเนื้อหา และยังไม่ครอบคลุมขั้นตอนที่ต้องดูต่อห้อง/ต่อวิชา เช่น ปิดภาคเรียน เช็กชื่อ พิมพ์เอกสาร ปพ. และส่งออก สช./Regis</div>'
     } catch (err) {
       resultsBody.innerHTML = '<div class="err">โหลดข้อมูลไม่สำเร็จ: ' + (err.message || err) + '<br>(อาจติด CORS ถ้า API ไม่อนุญาต origin นี้ — ลองเปิด DevTools ดู Network/Console เพื่อดูรายละเอียด)</div>'
     }
